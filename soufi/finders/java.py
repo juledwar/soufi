@@ -51,6 +51,11 @@ def _child_text(parent, name):
     return ''
 
 
+def _is_unresolved(value):
+    """Identify Maven or Gradle style placeholders left in POM values."""
+    return '${' in value or '@{' in value
+
+
 class JavaFinder(finder.SourceFinder):
     """Find Java source JARs.
 
@@ -256,9 +261,13 @@ class JavaFinder(finder.SourceFinder):
             ValueError,
         ):
             return None
-        return self._source_from_pom_root(root, group_id, parent_depth)
+        return self._source_from_pom_root(
+            root, group_id, group_id, parent_depth
+        )
 
-    def _source_from_pom_root(self, root, group_id, parent_depth):
+    def _source_from_pom_root(
+        self, root, group_id, artifact_group_id, parent_depth
+    ):
         """Resolve a GitHub source archive from parsed Maven POM metadata."""
 
         scm_element = next(
@@ -284,8 +293,21 @@ class JavaFinder(finder.SourceFinder):
             or _child_text(scm_element, 'url')
         )
         scm = _github_repository(scm_value)
+        # An explicit unsupported SCM is authoritative; do not replace it with
+        # a GitHub repository inherited from a parent project.
+        if scm_value and not scm:
+            LOG.info(
+                'Rejecting Maven candidate %s:%s:%s: POM declares an '
+                'unsupported SCM',
+                group_id,
+                self.name,
+                self.version,
+            )
+            return None
         if not scm and parent_depth < 2:
-            source_url = self._source_from_parent(root, parent_depth)
+            source_url = self._source_from_parent(
+                root, artifact_group_id, parent_depth
+            )
             if source_url:
                 return source_url
         # A project homepage is useful only when no usable SCM is declared.
@@ -301,9 +323,9 @@ class JavaFinder(finder.SourceFinder):
             )
             return None
 
-        return self._test_github_tags(scm, tag)
+        return self._test_github_tags(scm, tag if parent_depth == 0 else None)
 
-    def _source_from_parent(self, root, parent_depth):
+    def _source_from_parent(self, root, artifact_group_id, parent_depth):
         """Fetch a parent POM and resolve its SCM, up to the depth limit."""
         parent = next(
             (
@@ -317,6 +339,13 @@ class JavaFinder(finder.SourceFinder):
         artifact = _child_text(parent, 'artifactId')
         version = _child_text(parent, 'version')
         if not all((group, artifact, version)):
+            return None
+        # Parent SCM is a reasonable fallback only within the artifact's
+        # Maven group hierarchy, not for unrelated framework parents.
+        if not (
+            artifact_group_id == group
+            or artifact_group_id.startswith(f'{group}.')
+        ):
             return None
         pom_url = (
             f"{MAVEN_CENTRAL_URL}/{group.replace('.', '/')}/"
@@ -334,14 +363,16 @@ class JavaFinder(finder.SourceFinder):
         ):
             return None
         # Reuse the resolver for inherited SCM, with a small depth cap.
-        return self._source_from_pom_root(parent_root, group, parent_depth + 1)
+        return self._source_from_pom_root(
+            parent_root, group, artifact_group_id, parent_depth + 1
+        )
 
     def _test_github_tags(self, scm, tag):
         """Try explicit and version-based Git tags for a parsed Maven POM."""
         tags = []
         if (
             tag
-            and not self._is_unresolved(tag)
+            and not _is_unresolved(tag)
             and tag.upper() not in ('HEAD', 'TRUNK', 'MASTER', 'MAIN')
         ):
             tags.append(tag)
@@ -365,11 +396,6 @@ class JavaFinder(finder.SourceFinder):
             )
         return None
 
-    @staticmethod
-    def _is_unresolved(value):
-        """Identify Maven or Gradle style placeholders left in POM values."""
-        return '${' in value or '@{' in value
-
 
 class JavaDiscoveredSource(finder.DiscoveredSource):
     """A discovered Java source package."""
@@ -387,6 +413,7 @@ class JavaDiscoveredSource(finder.DiscoveredSource):
     ):
         super().__init__(urls, timeout=timeout, discovery_path=discovery_path)
         if urls and urls[0].startswith('https://codeload.github.com/'):
+            # GitHub codeload returns a tarball, unlike the Maven source JAR.
             self.archive_extension = '.tar.gz'
 
     def __repr__(self):

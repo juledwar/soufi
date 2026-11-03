@@ -43,10 +43,16 @@ class TestJavaFinder(base.TestCase):
             core='gav',
             wt='json',
         )
-        self.assertEqual((java.MAVEN_SEARCH_URL,), get.call_args_list[0].args)
-        self.assertEqual(expected, get.call_args_list[0].kwargs['params'])
-        get.assert_called_once()
-        self.assertEqual(1, head.call_count)
+        get.assert_called_once_with(java.MAVEN_SEARCH_URL, params=expected)
+        head.assert_called_once_with(
+            java.MAVEN_REPO_URL,
+            params=dict(
+                filepath=(
+                    f'{group.replace(".", "/")}/{finder.name}/'
+                    f'{finder.version}/{finder.name}-{finder.version}-sources.jar'
+                )
+            ),
+        )
 
     def test_get_source_info_raises_when_get_response_fails(self):
         self.patch_get_with_response(requests.codes.bad)
@@ -89,8 +95,28 @@ class TestJavaFinder(base.TestCase):
 
         self.assertEqual(found.url, source_url)
         self.assertEqual('maven-pom-github-tag-archive', finder.discovery_path)
-        self.assertEqual(3, test_url.call_count)
-        self.assertIn('/refs/tags/v2.4.1', test_url.call_args_list[1].args[0])
+        self.assertEqual(
+            [
+                mock.call(
+                    java.MAVEN_REPO_URL,
+                    params=dict(
+                        filepath=(
+                            f'org/example/{finder.name}/{finder.version}/'
+                            f'{finder.name}-{finder.version}-sources.jar'
+                        )
+                    ),
+                ),
+                mock.call(
+                    'https://codeload.github.com/example/library/tar.gz/'
+                    'refs/tags/v2.4.1'
+                ),
+                mock.call(
+                    'https://codeload.github.com/example/library/tar.gz/'
+                    'refs/tags/2.4.1'
+                ),
+            ],
+            test_url.call_args_list,
+        )
 
     def test_rejects_mismatched_maven_search_result(self):
         finder = self.make_finder(name='wanted', version='1.0')
@@ -140,7 +166,7 @@ class TestJavaFinder(base.TestCase):
             content=(
                 b'<project><scm><connection>'
                 b'scm:git:https://github.com/example/parent.git'
-                b'</connection><tag>v2.0</tag></scm></project>'
+                b'</connection><tag>v1.0</tag></scm></project>'
             )
         )
         get_url = self.patch(finder, 'get_url')
@@ -162,6 +188,59 @@ class TestJavaFinder(base.TestCase):
             'parent-1.0.pom',
             get_url.call_args_list[1].args[0],
         )
+        self.assertEqual(
+            [
+                mock.call(
+                    'https://codeload.github.com/example/parent/tar.gz/'
+                    'refs/tags/v2.0'
+                ),
+            ],
+            test_url.call_args_list,
+        )
+
+    def test_pom_does_not_inherit_scm_from_unrelated_parent(self):
+        finder = self.make_finder(name='child', version='2.0')
+        response = mock.Mock(
+            content=(
+                b'<project><parent><groupId>org.framework</groupId>'
+                b'<artifactId>framework-parent</artifactId>'
+                b'<version>1.0</version></parent></project>'
+            )
+        )
+        get_url = self.patch(finder, 'get_url')
+        get_url.return_value = response
+        test_url = self.patch(finder, 'test_url')
+
+        self.assertIsNone(finder._source_from_pom('org.example.application'))
+        get_url.assert_called_once_with(
+            'https://repo.maven.apache.org/maven2/org/example/'
+            'application/child/2.0/child-2.0.pom'
+        )
+        test_url.assert_not_called()
+
+    def test_pom_does_not_inherit_parent_scm_over_explicit_unsupported_scm(
+        self,
+    ):
+        finder = self.make_finder(name='child', version='2.0')
+        response = mock.Mock(
+            content=(
+                b'<project><parent><groupId>org.example</groupId>'
+                b'<artifactId>parent</artifactId><version>1.0</version>'
+                b'</parent><scm><connection>'
+                b'scm:git:https://gitlab.com/example/child.git'
+                b'</connection></scm></project>'
+            )
+        )
+        get_url = self.patch(finder, 'get_url')
+        get_url.return_value = response
+        test_url = self.patch(finder, 'test_url')
+
+        self.assertIsNone(finder._source_from_pom('org.example.child'))
+        get_url.assert_called_once_with(
+            'https://repo.maven.apache.org/maven2/org/example/child/'
+            'child/2.0/child-2.0.pom'
+        )
+        test_url.assert_not_called()
 
     def test_pom_does_not_probe_unresolved_or_floating_tags(self):
         finder = self.make_finder(name='child', version='2.0')
