@@ -38,7 +38,10 @@ class TestJavaFinder(base.TestCase):
         found_url = finder.get_source_url()
         self.assertEqual(found_url, url)
         expected = dict(
-            q=f'a:{finder.name} AND v:{finder.version} AND l:sources',
+            q=(
+                f'a:{java._solr_literal(finder.name)} AND '
+                f'v:{java._solr_literal(finder.version)} AND l:sources'
+            ),
             rows=100,
             core='gav',
             wt='json',
@@ -153,6 +156,12 @@ class TestJavaFinder(base.TestCase):
             java._github_repository('git@github.com:owner/repo.git/'),
         )
 
+    def test_solr_literal_escapes_special_characters(self):
+        self.assertEqual(
+            '"1.0.0\\+build\\:metadata"',
+            java._solr_literal('1.0.0+build:metadata'),
+        )
+
     def test_pom_inherits_scm_from_parent(self):
         finder = self.make_finder(name='child', version='2.0')
         child = mock.Mock(
@@ -242,6 +251,106 @@ class TestJavaFinder(base.TestCase):
         )
         test_url.assert_not_called()
 
+    def test_pom_inherits_parent_when_child_scm_is_unresolved(self):
+        finder = self.make_finder(name='child', version='2.0')
+        child = mock.Mock(
+            content=(
+                b'<project><parent><groupId>org.example</groupId>'
+                b'<artifactId>parent</artifactId><version>1.0</version>'
+                b'</parent><scm><connection>'
+                b'scm:git:https://github.com/example/${project.artifactId}.git'
+                b'</connection></scm></project>'
+            )
+        )
+        parent = mock.Mock(
+            content=(
+                b'<project><scm><connection>'
+                b'https://github.com/example/parent.git'
+                b'</connection></scm></project>'
+            )
+        )
+        get_url = self.patch(finder, 'get_url')
+        get_url.side_effect = [child, parent]
+        archive = mock.Mock(url='https://example.com/source.tar.gz')
+        test_url = self.patch(finder, 'test_url')
+        test_url.return_value = archive
+
+        self.assertEqual(
+            archive.url, finder._source_from_pom('org.example.child')
+        )
+        self.assertEqual(
+            [
+                mock.call(
+                    'https://repo.maven.apache.org/maven2/org/example/child/'
+                    'child/2.0/child-2.0.pom'
+                ),
+                mock.call(
+                    'https://repo.maven.apache.org/maven2/org/example/parent/'
+                    '1.0/parent-1.0.pom'
+                ),
+            ],
+            get_url.call_args_list,
+        )
+        self.assertEqual(
+            [
+                mock.call(
+                    'https://codeload.github.com/example/parent/tar.gz/'
+                    'refs/tags/v2.0'
+                ),
+            ],
+            test_url.call_args_list,
+        )
+
+    def test_pom_ignores_nested_scm_and_uses_project_scm(self):
+        finder = self.make_finder(name='child', version='2.0')
+        response = mock.Mock(
+            content=(
+                b'<project><build><plugins><plugin><configuration>'
+                b'<scm><connection>https://github.com/wrong/repo.git'
+                b'</connection></scm></configuration></plugin></plugins>'
+                b'</build><scm><connection>'
+                b'https://github.com/right/repo.git'
+                b'</connection></scm></project>'
+            )
+        )
+        self.patch(finder, 'get_url').return_value = response
+        archive = mock.Mock(url='https://example.com/source.tar.gz')
+        test_url = self.patch(finder, 'test_url')
+        test_url.return_value = archive
+
+        self.assertEqual(archive.url, finder._source_from_pom('org.example'))
+        self.assertEqual(
+            [
+                mock.call(
+                    'https://codeload.github.com/right/repo/tar.gz/'
+                    'refs/tags/v2.0'
+                ),
+            ],
+            test_url.call_args_list,
+        )
+
+    def test_pom_ignores_nested_parent_element(self):
+        finder = self.make_finder(name='child', version='2.0')
+        response = mock.Mock(
+            content=(
+                b'<project><build><plugins><plugin><configuration>'
+                b'<parent><groupId>org.example</groupId>'
+                b'<artifactId>wrong-parent</artifactId><version>1.0</version>'
+                b'</parent></configuration></plugin></plugins></build>'
+                b'</project>'
+            )
+        )
+        get_url = self.patch(finder, 'get_url')
+        get_url.return_value = response
+        test_url = self.patch(finder, 'test_url')
+
+        self.assertIsNone(finder._source_from_pom('org.example.child'))
+        get_url.assert_called_once_with(
+            'https://repo.maven.apache.org/maven2/org/example/child/'
+            'child/2.0/child-2.0.pom'
+        )
+        test_url.assert_not_called()
+
     def test_pom_does_not_probe_unresolved_or_floating_tags(self):
         finder = self.make_finder(name='child', version='2.0')
         response = mock.Mock(
@@ -257,10 +366,19 @@ class TestJavaFinder(base.TestCase):
         test_url.side_effect = [False, archive]
 
         self.assertEqual(archive.url, finder._source_from_pom('org.example'))
-        self.assertNotIn(
-            '${project.version}', test_url.call_args_list[0].args[0]
+        self.assertEqual(
+            [
+                mock.call(
+                    'https://codeload.github.com/example/project/tar.gz/'
+                    'refs/tags/v2.0'
+                ),
+                mock.call(
+                    'https://codeload.github.com/example/project/tar.gz/'
+                    'refs/tags/2.0'
+                ),
+            ],
+            test_url.call_args_list,
         )
-        self.assertIn('/refs/tags/v2.0', test_url.call_args_list[0].args[0])
 
     def test_pom_does_not_probe_main_as_a_tag(self):
         finder = self.make_finder(name='child', version='2.0')
@@ -277,7 +395,15 @@ class TestJavaFinder(base.TestCase):
         test_url.return_value = archive
 
         self.assertEqual(archive.url, finder._source_from_pom('org.example'))
-        self.assertIn('/refs/tags/v2.0', test_url.call_args.args[0])
+        self.assertEqual(
+            [
+                mock.call(
+                    'https://codeload.github.com/example/project/tar.gz/'
+                    'refs/tags/v2.0'
+                ),
+            ],
+            test_url.call_args_list,
+        )
 
     def test_parent_pom_download_failure_uses_project_homepage(self):
         finder = self.make_finder(name='child', version='2.0')
@@ -290,9 +416,23 @@ class TestJavaFinder(base.TestCase):
         )
         get_url = self.patch(finder, 'get_url')
         get_url.side_effect = [child, exceptions.DownloadError('unavailable')]
-        self.patch(finder, 'test_url').return_value = False
+        test_url = self.patch(finder, 'test_url')
+        test_url.return_value = False
 
         self.assertIsNone(finder._source_from_pom('org.example.child'))
+        self.assertEqual(
+            [
+                mock.call(
+                    'https://codeload.github.com/example/project/tar.gz/'
+                    'refs/tags/v2.0'
+                ),
+                mock.call(
+                    'https://codeload.github.com/example/project/tar.gz/'
+                    'refs/tags/2.0'
+                ),
+            ],
+            test_url.call_args_list,
+        )
 
     def test_pom_without_scm_or_homepage_returns_none(self):
         finder = self.make_finder(name='child', version='2.0')
@@ -301,7 +441,7 @@ class TestJavaFinder(base.TestCase):
 
         self.assertIsNone(finder._source_from_pom('org.example'))
 
-    def test_ambiguous_artifacts_do_not_use_a_pom_guess(self):
+    def test_ambiguous_artifact_groups_are_not_probed(self):
         finder = self.make_finder(name='client', version='1.0')
         source_response = mock.Mock()
         source_response.json.return_value = {'response': {'docs': []}}
@@ -318,13 +458,43 @@ class TestJavaFinder(base.TestCase):
             source_response,
             artifact_response,
         ]
-        self.patch(finder, '_test_sources_jar').return_value = None
+        test_jar = self.patch(finder, '_test_sources_jar')
         from_pom = self.patch(finder, '_source_from_pom')
 
         self.assertRaises(exceptions.SourceNotFound, finder.get_source_url)
+        test_jar.assert_not_called()
         from_pom.assert_not_called()
 
-    def test_checks_all_source_jars_before_trying_pom(self):
+    def test_ambiguous_sources_groups_are_not_probed(self):
+        finder = self.make_finder(name='client', version='1.0')
+        source_response = mock.Mock()
+        source_response.json.return_value = {
+            'response': {
+                'docs': [
+                    {'g': 'org.first', 'a': 'client', 'v': '1.0'},
+                    {'g': 'org.second', 'a': 'client', 'v': '1.0'},
+                ]
+            }
+        }
+        get_url = self.patch(finder, 'get_url')
+        get_url.return_value = source_response
+        test_jar = self.patch(finder, '_test_sources_jar')
+        from_pom = self.patch(finder, '_source_from_pom')
+
+        self.assertRaises(exceptions.SourceNotFound, finder.get_source_url)
+        get_url.assert_called_once_with(
+            java.MAVEN_SEARCH_URL,
+            params=dict(
+                q='a:"client" AND v:"1.0" AND l:sources',
+                rows=100,
+                core='gav',
+                wt='json',
+            ),
+        )
+        test_jar.assert_not_called()
+        from_pom.assert_not_called()
+
+    def test_unique_sources_group_uses_its_pom_before_other_groups(self):
         finder = self.make_finder(name='client', version='1.0')
         source_response = mock.Mock()
         source_response.json.return_value = {
@@ -334,33 +504,26 @@ class TestJavaFinder(base.TestCase):
                 ]
             }
         }
-        artifact_response = mock.Mock()
-        artifact_response.json.return_value = {
-            'response': {
-                'docs': [
-                    {'g': 'org.example', 'a': 'client', 'v': '1.0'},
-                    {'g': 'org.other', 'a': 'client', 'v': '1.0'},
-                ]
-            }
-        }
-        self.patch(finder, 'get_url').side_effect = [
-            source_response,
-            artifact_response,
-        ]
-        checked = []
-
-        def test_jar(group):
-            checked.append(group)
-            return None
-
-        self.patch(finder, '_test_sources_jar').side_effect = test_jar
+        get_url = self.patch(finder, 'get_url')
+        get_url.return_value = source_response
+        test_jar = self.patch(finder, '_test_sources_jar')
+        test_jar.return_value = None
         from_pom = self.patch(finder, '_source_from_pom')
         from_pom.return_value = 'https://example.com/source.tar.gz'
 
         self.assertEqual(
             'https://example.com/source.tar.gz', finder.get_source_url()
         )
-        self.assertEqual(['org.example', 'org.other'], checked)
+        get_url.assert_called_once_with(
+            java.MAVEN_SEARCH_URL,
+            params=dict(
+                q='a:"client" AND v:"1.0" AND l:sources',
+                rows=100,
+                core='gav',
+                wt='json',
+            ),
+        )
+        test_jar.assert_called_once_with('org.example')
         from_pom.assert_called_once_with('org.example')
 
     def test_group_id_constrains_queries_and_pom_fallback(self):
@@ -386,11 +549,13 @@ class TestJavaFinder(base.TestCase):
         self.assertEqual(
             'https://example.com/source.tar.gz', finder.get_source_url()
         )
-        self.assertIn(
-            'g:org.example', get_url.call_args_list[0].kwargs['params']['q']
+        self.assertEqual(
+            'g:"org.example" AND a:"client" AND v:"1.0" AND l:sources',
+            get_url.call_args_list[0].kwargs['params']['q'],
         )
-        self.assertIn(
-            'g:org.example', get_url.call_args_list[1].kwargs['params']['q']
+        self.assertEqual(
+            'g:"org.example" AND a:"client" AND v:"1.0"',
+            get_url.call_args_list[1].kwargs['params']['q'],
         )
         from_pom.assert_called_once_with('org.example')
 
@@ -413,7 +578,7 @@ class TestJavaFinder(base.TestCase):
         self.assertRaises(exceptions.SourceNotFound, finder.get_source_url)
         from_pom.assert_not_called()
 
-    def test_returns_sources_jar_from_later_artifact_candidate(self):
+    def test_returns_sources_jar_from_unique_artifact_candidate(self):
         finder = self.make_finder(name='client', version='1.0')
         source_response = mock.Mock()
         source_response.json.return_value = {'response': {'docs': []}}
@@ -422,7 +587,6 @@ class TestJavaFinder(base.TestCase):
             'response': {
                 'docs': [
                     {'g': 'org.first', 'a': 'client', 'v': '1.0'},
-                    {'g': 'org.second', 'a': 'client', 'v': '1.0'},
                 ]
             }
         }
@@ -431,13 +595,12 @@ class TestJavaFinder(base.TestCase):
             artifact_response,
         ]
         source_url = 'https://example.com/client-sources.jar'
-        self.patch(finder, '_test_sources_jar').side_effect = [
-            None,
-            source_url,
-        ]
+        test_jar = self.patch(finder, '_test_sources_jar')
+        test_jar.return_value = source_url
         from_pom = self.patch(finder, '_source_from_pom')
 
         self.assertEqual(source_url, finder.get_source_url())
+        test_jar.assert_called_once_with('org.first')
         from_pom.assert_not_called()
 
     def test_artifact_search_failure_raises_source_not_found(self):
@@ -584,8 +747,11 @@ class TestJavaFinder(base.TestCase):
         finder.get_release_history()
         call_args = get.call_args
         query = call_args.kwargs['params']['q']
-        self.assertIn(f'g:{group_id}', query)
-        self.assertIn(f'a:{name}', query)
+        self.assertEqual(
+            f'g:{java._solr_literal(group_id)} AND '
+            f'a:{java._solr_literal(name)} l:sources',
+            query,
+        )
 
 
 class TestNPMDiscoveredSource(base.TestCase):

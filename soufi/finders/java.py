@@ -43,17 +43,29 @@ def _github_repository(value):
 
 def _child_text(parent, name):
     """Return a direct child value by local XML name, ignoring namespaces."""
+    child = _child_element(parent, name)
+    return (child.text or '').strip() if child is not None else ''
+
+
+def _child_element(parent, name):
+    """Return a direct child element by local XML name."""
     if parent is None:
-        return ''
+        return None
     for child in parent:
         if child.tag.rsplit('}', 1)[-1] == name:
-            return (child.text or '').strip()
-    return ''
+            return child
+    return None
 
 
 def _is_unresolved(value):
     """Identify Maven or Gradle style placeholders left in POM values."""
     return '${' in value or '@{' in value
+
+
+def _solr_literal(value):
+    """Quote and escape a literal term for the Solr standard query parser."""
+    escaped = re.sub(r'([+\-!(){}\[\]^"~*?:/\\&|])', r'\\\1', str(value))
+    return f'"{escaped}"'
 
 
 class JavaFinder(finder.SourceFinder):
@@ -85,9 +97,12 @@ class JavaFinder(finder.SourceFinder):
         # Build query - if group_id is provided, filter by it to avoid
         # matching different artifacts with the same name.
         if self.group_id:
-            query = f'g:{self.group_id} AND a:{self.name} l:sources'
+            query = (
+                f'g:{_solr_literal(self.group_id)} AND '
+                f'a:{_solr_literal(self.name)} l:sources'
+            )
         else:
-            query = f'a:{self.name} l:sources'
+            query = f'a:{_solr_literal(self.name)} l:sources'
         params = dict(
             q=query,
             rows=200,
@@ -132,27 +147,45 @@ class JavaFinder(finder.SourceFinder):
 
     def get_source_url(self):
         """Find a source JAR, then try SCM metadata for an exact artifact."""
-        query = f'a:{self.name} AND v:{self.version} AND l:sources'
+        query = (
+            f'a:{_solr_literal(self.name)} AND '
+            f'v:{_solr_literal(self.version)} AND l:sources'
+        )
         if self.group_id:
-            query = f'g:{self.group_id} AND ' + query
+            query = f'g:{_solr_literal(self.group_id)} AND ' + query
         data = self._search_maven(query)
 
-        # Keep every exact group in Solr order: all source JARs must be checked
-        # before a POM tag is considered, and a POM is safe only when its group
-        # is unambiguous.
+        # Filter exact GAV results before considering any archive.
         source_records = [
             r
             for r in data.get('response', {}).get('docs', [])
             if self._matches_coordinates(r)
         ]
         source_groups = list(dict.fromkeys(r['g'] for r in source_records))
-        checked_groups = set()
-        for group in source_groups:
-            checked_groups.add(group)
+
+        if not self.group_id and len(source_groups) > 1:
+            LOG.info(
+                'Rejecting ambiguous Maven sources for %s:%s: specify '
+                'group_id to choose among %s',
+                self.name,
+                self.version,
+                ', '.join(source_groups),
+            )
+            raise exceptions.SourceNotFound
+
+        # A unique sources-classifier result identifies the artifact group.
+        # Do not switch to a different publisher if its JAR is missing.
+        if source_groups:
+            group = source_groups[0]
             source_url = self._test_sources_jar(group)
             if source_url:
                 self.discovery_path = 'maven-sources-jar'
                 return source_url
+            source_url = self._source_from_pom(group)
+            if source_url:
+                self.discovery_path = 'maven-pom-github-tag-archive'
+                return source_url
+            raise exceptions.SourceNotFound
         if data.get('response', {}).get('docs') and not source_records:
             LOG.info(
                 'Rejecting Maven sources result for %s:%s: coordinates do '
@@ -162,9 +195,13 @@ class JavaFinder(finder.SourceFinder):
             )
         # Search for the published artifact itself. Unlike the source-label
         # query, this can discover artifacts that do not publish a sources JAR.
-        artifact_query = f'a:{self.name} AND v:{self.version}'
+        artifact_query = (
+            f'a:{_solr_literal(self.name)} AND v:{_solr_literal(self.version)}'
+        )
         if self.group_id:
-            artifact_query = f'g:{self.group_id} AND ' + artifact_query
+            artifact_query = (
+                f'g:{_solr_literal(self.group_id)} AND ' + artifact_query
+            )
         artifact_data = self._search_maven(artifact_query)
 
         records = [
@@ -180,39 +217,28 @@ class JavaFinder(finder.SourceFinder):
                 self.version,
             )
         artifact_groups = list(dict.fromkeys(r['g'] for r in records))
-        candidate_groups = list(dict.fromkeys(source_groups + artifact_groups))
+        if not self.group_id and len(artifact_groups) > 1:
+            LOG.info(
+                'Rejecting ambiguous Maven artifact %s:%s: specify '
+                'group_id to choose among %s',
+                self.name,
+                self.version,
+                ', '.join(artifact_groups),
+            )
+            raise exceptions.SourceNotFound
 
-        # A later artifact hit may still publish the real source JAR, so check
-        # all exact candidate coordinates before accepting a looser SCM tag.
-        for group in candidate_groups:
-            if group in checked_groups:
-                continue
-            checked_groups.add(group)
+        if artifact_groups:
+            group = artifact_groups[0]
             source_url = self._test_sources_jar(group)
             if source_url:
                 self.discovery_path = 'maven-sources-jar'
                 return source_url
-
-        pom_group = self._unambiguous_pom_group(source_groups, artifact_groups)
-        if pom_group:
-            source_url = self._source_from_pom(pom_group)
+            source_url = self._source_from_pom(group)
             if source_url:
                 self.discovery_path = 'maven-pom-github-tag-archive'
                 return source_url
 
         raise exceptions.SourceNotFound
-
-    def _unambiguous_pom_group(self, source_groups, artifact_groups):
-        """Choose the only defensible Maven group for the POM fallback."""
-        if self.group_id:
-            if self.group_id in source_groups + artifact_groups:
-                return self.group_id
-            return None
-        if len(source_groups) == 1:
-            return source_groups[0]
-        if not source_groups and len(artifact_groups) == 1:
-            return artifact_groups[0]
-        return None
 
     def _search_maven(self, query):
         """Return a Solr response for a Maven query or raise if unavailable."""
@@ -270,21 +296,9 @@ class JavaFinder(finder.SourceFinder):
     ):
         """Resolve a GitHub source archive from parsed Maven POM metadata."""
 
-        scm_element = next(
-            (
-                element
-                for element in root.iter()
-                if element.tag.rsplit('}', 1)[-1] == 'scm'
-            ),
-            None,
-        )
-        project_element = next(
-            (
-                element
-                for element in root.iter()
-                if element.tag.rsplit('}', 1)[-1] == 'project'
-            ),
-            None,
+        scm_element = _child_element(root, 'scm')
+        project_element = (
+            root if root.tag.rsplit('}', 1)[-1] == 'project' else None
         )
         tag = _child_text(scm_element, 'tag')
         scm_value = (
@@ -295,7 +309,7 @@ class JavaFinder(finder.SourceFinder):
         scm = _github_repository(scm_value)
         # An explicit unsupported SCM is authoritative; do not replace it with
         # a GitHub repository inherited from a parent project.
-        if scm_value and not scm:
+        if scm_value and not _is_unresolved(scm_value) and not scm:
             LOG.info(
                 'Rejecting Maven candidate %s:%s:%s: POM declares an '
                 'unsupported SCM',
@@ -327,14 +341,7 @@ class JavaFinder(finder.SourceFinder):
 
     def _source_from_parent(self, root, artifact_group_id, parent_depth):
         """Fetch a parent POM and resolve its SCM, up to the depth limit."""
-        parent = next(
-            (
-                element
-                for element in root.iter()
-                if element.tag.rsplit('}', 1)[-1] == 'parent'
-            ),
-            None,
-        )
+        parent = _child_element(root, 'parent')
         group = _child_text(parent, 'groupId')
         artifact = _child_text(parent, 'artifactId')
         version = _child_text(parent, 'version')
@@ -403,11 +410,6 @@ class JavaDiscoveredSource(finder.DiscoveredSource):
     make_archive = finder.DiscoveredSource.remote_url_is_archive
     archive_extension = '.jar'
 
-    def populate_archive(self, *args, **kwargs):  # pragma: no cover
-        # Required by the base class but JARs are already ZIP files so there is
-        # nothing to do.
-        pass
-
     def __init__(
         self, urls, timeout=finder.DEFAULT_TIMEOUT, discovery_path=None
     ):
@@ -415,6 +417,11 @@ class JavaDiscoveredSource(finder.DiscoveredSource):
         if urls and urls[0].startswith('https://codeload.github.com/'):
             # GitHub codeload returns a tarball, unlike the Maven source JAR.
             self.archive_extension = '.tar.gz'
+
+    def populate_archive(self, *args, **kwargs):  # pragma: no cover
+        # Required by the base class but JARs are already ZIP files so there is
+        # nothing to do.
+        pass
 
     def __repr__(self):
         return self.urls[0]
