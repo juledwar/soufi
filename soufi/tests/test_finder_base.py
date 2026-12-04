@@ -6,6 +6,7 @@ import shutil
 import tarfile
 import tempfile
 from io import BytesIO
+from unittest import mock
 
 import fixtures
 import requests
@@ -143,6 +144,30 @@ class TestSourceFinderBase(base.TestCase):
             "example-key",
             creator,
             expiration_time=99,
+        )
+
+    def test_test_url_caches_head_responses_by_query(self):
+        sf = self.TestFinder(cache_backend='dogpile.cache.memory')
+        url = 'https://example.com/source'
+        head = self.patch(requests, 'head')
+        first, second = requests.Response(), requests.Response()
+        first.status_code = second.status_code = requests.codes.ok
+        head.side_effect = [first, second]
+
+        self.assertIs(first, sf.test_url(url, params={'version': '1'}))
+        self.assertIs(second, sf.test_url(url, params={'version': '2'}))
+        self.assertIs(first, sf.test_url(url, params={'version': '1'}))
+        self.assertEqual(
+            [
+                mock.call(
+                    url,
+                    timeout=30,
+                    allow_redirects=True,
+                    params={'version': v},
+                )
+                for v in ('1', '2')
+            ],
+            head.call_args_list,
         )
 
 
