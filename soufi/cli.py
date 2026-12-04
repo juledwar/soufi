@@ -319,7 +319,7 @@ def main():
 @click.option(
     "--group-id",
     default=None,
-    help="Maven groupId to disambiguate Java artifacts",
+    help="Maven groupId of the publisher for source JARs and POM fallback",
 )
 @click.option(
     "--output",
