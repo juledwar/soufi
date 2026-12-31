@@ -16,6 +16,28 @@ class TestCLI(base.TestCase):
         super().setUp()
         self.runner = CliRunner()
 
+    def test_fedora_mirror_options(self):
+        factory = self.patch(cli.finder, 'factory')
+        result = self.runner.invoke(
+            cli.main,
+            [
+                'find',
+                'fedora',
+                'tool',
+                '1-2.fc42',
+                '--repo',
+                'updates',
+                '--repodir',
+                'https://mirror.test',
+            ],
+        )
+        self.assertEqual(0, result.exit_code, result.output)
+        self.assertEqual('fedora', factory.call_args.args[0])
+        self.assertEqual(('updates',), factory.call_args.kwargs['repos'])
+        self.assertEqual(
+            ('https://mirror.test',), factory.call_args.kwargs['repodirs']
+        )
+
     def test_main_uses_legacy_implicit_find_mode(self):
         python = self.patch(cli.Finder, "python")
         python.return_value = mock.Mock(discovery_path=None)

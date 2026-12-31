@@ -51,6 +51,7 @@ class Distro(enum.Enum):
     debian = "debian"
     ubuntu = "ubuntu"
     rhel = "rhel"
+    fedora = "fedora"
     centos = "centos"
     alpine = "alpine"
     photon = "photon"

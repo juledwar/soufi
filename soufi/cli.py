@@ -192,6 +192,32 @@ class Finder:
         return cls.find(photon_finder)
 
     @classmethod
+    def fedora(
+        cls,
+        name,
+        version,
+        repos=None,
+        repodirs=None,
+        source_repos=None,
+        binary_repos=None,
+        timeout=None,
+    ):
+        fedora_finder = finder.factory(
+            "fedora",
+            name=name,
+            version=version,
+            s_type=finder.SourceType.os,
+            repos=repos,
+            repodirs=repodirs,
+            source_repos=source_repos,
+            binary_repos=binary_repos,
+            cache_backend="dogpile.cache.memory",
+            cache_args=dict(cache_dict=LRU_CACHE),
+            timeout=timeout,
+        )
+        return cls.find(fedora_finder)
+
+    @classmethod
     def rhel(
         cls, name, version, source_repos=None, binary_repos=None, timeout=None
     ):
@@ -291,8 +317,13 @@ def main():
     "--repo",
     default=(),
     multiple=True,
-    help="For CentOS/Almalinux, name of repo to use instead of defaults. "
-    "Use 'optimal' to use an extended optimal set. May be repeated.",
+    help="For CentOS/AlmaLinux, name a repo or use 'optimal' for the "
+    "extended set. For Fedora, select releases or updates. May be repeated.",
+)
+@click.option(
+    "--repodir",
+    multiple=True,
+    help="Fedora mirror root for releases and updates. May be repeated.",
 )
 @click.option(
     "--source-repo",
@@ -352,6 +383,7 @@ def find(
     pyindex,
     aports,
     repo,
+    repodir,
     goproxy,
     group_id,
     output,
@@ -370,8 +402,8 @@ def find(
     name specifed.  If the original source is already an archive then that
     archive is used instead.
 
-    The sources currently supported are 'debian', 'ubuntu', 'rhel', 'centos',
-    'alpine', 'photon', 'java', 'go', 'python', 'create', 'phppecl',
+    The sources currently supported are 'debian', 'ubuntu', 'rhel', 'fedora',
+    'centos', 'alpine', 'photon', 'java', 'go', 'python', 'create', 'phppecl',
     'phpcomposer', and 'npm', one of which must be specified as the DISTRO
     argument.
     """
@@ -396,9 +428,13 @@ def find(
             disc_source = func(pyindex=pyindex)
         elif distro == "alpine":
             disc_source = func(aports_dir=aports)
-        elif distro == "centos":
+        elif distro in ("centos", "fedora"):
+            options = {"repodirs": repodir} if distro == "fedora" else {}
             disc_source = func(
-                repos=repo, source_repos=source_repo, binary_repos=binary_repo
+                repos=repo,
+                source_repos=source_repo,
+                binary_repos=binary_repo,
+                **options,
             )
         elif distro in ("photon", "rhel"):
             disc_source = func(

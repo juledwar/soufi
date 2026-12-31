@@ -247,7 +247,7 @@ def load_repomd(url):
         r.raw.decode_content = True
         repomd_xml = defusedxml.lxml.parse(r.raw)
 
-    # determine the location of *primary.xml.gz from the repomd.xml
+    # Determine the location of the compressed primary XML.
     primary_element = repomd_xml.find(
         'repo:data[@type="primary"]/repo:location', namespaces=repomd._ns
     )
@@ -260,7 +260,17 @@ def load_repomd(url):
     repo = {}
     with requests.get(primary_url, stream=True, timeout=timeout) as r:
         r.raw.decode_content = True
-        with gzip.GzipFile(fileobj=r.raw) as uncompressed:
+        if primary_path.suffix == '.zst':
+            try:
+                import zstandard
+            except ImportError as exc:
+                raise ImportError(
+                    'Install soufi[fedora] to read Zstandard metadata'
+                ) from exc
+            stream = zstandard.ZstdDecompressor().stream_reader(r.raw)
+        else:
+            stream = gzip.GzipFile(fileobj=r.raw)
+        with stream as uncompressed:
             for element in defusedxml.lxml.parse(uncompressed).getroot():
                 package = repomd.Package(element)
                 repo.setdefault(package.name, [])

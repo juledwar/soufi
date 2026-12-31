@@ -31,6 +31,7 @@ class TestFinderFactory(base.TestCase):
             "centos",
             "crate",
             "debian",
+            "fedora",
             "gem",
             "go",
             "java",
