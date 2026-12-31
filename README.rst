@@ -11,6 +11,7 @@ Currently supported finders are:
  - Ubuntu OS packages
  - Red Hat (UBI) packages
  - CentOS packages
+ - Fedora packages
  - Alpine packages
  - Photon OS packages
  - AlmaLinux OS packages
@@ -42,6 +43,25 @@ Install Soufi with pip::
 or, with the command-line tool::
 
    pip install soufi[cli]
+
+Fedora mirrors
+^^^^^^^^^^^^^^
+
+Install ``soufi[fedora]`` (or ``soufi[cli,fedora]`` for the command line)
+to read Fedora's Zstandard-compressed repository metadata.
+
+For Fedora, the release tag in a version such as ``1.2-3.fc42`` selects
+release 42. Without a tag, Soufi discovers releases from the mirror index.
+By default both the releases and updates trees are searched for x86_64.
+
+.. code:: bash
+
+    soufi find fedora tool-libs 1.2-3.fc42 --repo updates --repodir https://mirror.example/fedora/linux
+
+The corresponding finder options are ``repos=['updates']`` and
+``repodirs=['https://mirror.example/fedora/linux']``. For a custom layout
+or another architecture, supply the full ``--binary-repo`` and
+``--source-repo`` URLs instead.
 
 Using the command line
 ^^^^^^^^^^^^^^^^^^^^^^

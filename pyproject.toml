@@ -43,6 +43,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+fedora = ["zstandard>=0.18.0"]
 test = [
     "build",
     "coverage[toml]",
@@ -92,7 +93,7 @@ exclude = []
 
 [tool.hatch.envs.default]
 path = ".hatch"
-features = ["test", "cli"]
+features = ["test", "cli", "fedora"]
 
 # Bootstrap or upgrade an existing virtualenv:
 scripts.install = [
